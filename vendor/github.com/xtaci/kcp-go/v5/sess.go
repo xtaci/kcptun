@@ -82,14 +82,24 @@ const (
 	// legacy block-cipher header size: nonce + CRC32
 	cryptHeaderSize = nonceSize + crcSize
 
-	// maximum packet size (IPv4)
-	maxPacketSize = 1472
-
-	// cmsg packet size
-	cmsgPacketSize = 64
+	// fecPacketHeaderSize is the size of the packet header with FEC.
+	fecPacketHeaderSize = fecHeaderSize + 2 // FEC header + 2B payload size field
 
 	// conversation ID field size (bytes)
 	convSize = 4
+
+	// oobHeaderSize is the size of the header for out-of-band (OOB) packets.
+	// Layout: FEC Packet Header | conv (4B) | OOB payload |
+	oobHeaderSize = fecPacketHeaderSize + convSize
+
+	// maximum packet size (IPv4)
+	maxPacketSize = 1472
+
+	// minimum plaintext size for a KCP packet
+	minPlaintext = min(IKCP_OVERHEAD, oobHeaderSize)
+
+	// cmsg packet size
+	cmsgPacketSize = 64
 
 	// accept backlog: max pending connections for Listener
 	acceptBacklog = 128
@@ -276,7 +286,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 
 	// calculate additional header size introduced by FEC
 	if sess.fecEncoder != nil {
-		sess.headerSize += fecHeaderSizePlus2
+		sess.headerSize += fecPacketHeaderSize
 	}
 
 	sess.kcp = NewKCP(conv, sess.output)
@@ -1097,7 +1107,7 @@ func (s *UDPSession) SendOOB(data []byte) error {
 
 	// Allocate buffer with reserved header space.
 	// s.headerSize includes the space needed by the FEC encoder.
-	buf := defaultBufferPool.Get()[:size+s.headerSize]
+	buf := defaultBufferPool.Get()[:s.headerSize+size]
 	// Encode conversation ID.
 	binary.LittleEndian.PutUint32(buf[s.headerSize:], s.kcp.conv)
 
@@ -1140,6 +1150,7 @@ func (s *UDPSession) notifyWriteEvent() {
 	}
 }
 
+// The first socket error is retained; closing the channel wakes waiters once.
 func (s *UDPSession) notifyReadError(err error) {
 	defer s.callReadNotify()
 
@@ -1203,8 +1214,7 @@ func (s *UDPSession) dispatch(data []byte) {
 	}
 
 	// basic check for minimum packet size
-	// NOTE: OOB allows sender small packets and even empty packets.
-	if len(data) < min(IKCP_OVERHEAD, fecHeaderSizePlus2+convSize) {
+	if len(data) < minPlaintext {
 		DefaultSnmp.addKCPInErrors(1)
 		return
 	}
@@ -1232,7 +1242,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 
 	switch fecFlag {
 	case typeData, typeParity: // packet with FEC
-		if len(data) < fecHeaderSizePlus2 {
+		if len(data) < fecPacketHeaderSize {
 			DefaultSnmp.increaseInErrs()
 			return
 		}
@@ -1257,7 +1267,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		// only data packets are fed into kcp directly
 		// parity packets are only used for recovery
 		if f.flag() == typeData {
-			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
+			if ret := s.kcp.Input(data[fecPacketHeaderSize:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				kcpInErrors++
 			}
 		}
@@ -1299,8 +1309,8 @@ func (s *UDPSession) kcpInput(data []byte) {
 		// If an OOB callback is registered, invoke it synchronously.
 		// The callback is responsible for ensuring non-blocking behavior.
 		if callback := s.callbackForOOB.Load(); callback != nil {
-			// Data layout: | FEC header (fecHeaderSizePlus2) | conv (4B) | OOB payload |
-			(*callback)(data[fecHeaderSizePlus2+convSize:])
+			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
+			(*callback)(data[oobHeaderSize:])
 		}
 	default: // packet without FEC
 		s.mutex.Lock()
@@ -1362,7 +1372,7 @@ type (
 		udpPort      uint16         // the local UDP port, if applicable
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
-		sessions connManager // all sessions accepted by this Listener
+		sessions connManagerImpl // all sessions accepted by this Listener
 		acceptCh chan *UDPSession
 		shutdown *libsync.Quit // signals closure and tracks active dispatch calls
 
@@ -1376,9 +1386,14 @@ type (
 
 // getConn finds or atomically creates the session for an incoming packet.
 func (l *Listener) getConn(laddr libnetip.AddrInterface, localAddr, remoteAddr *net.UDPAddr, hasConv bool, conv, sn uint32) (*UDPSession, bool) {
+	sess, loaded := l.sessions.Load(laddr, remoteAddr)
+	if loaded && (!hasConv || conv == sess.kcp.conv) {
+		return sess, false
+	}
+
 	var created bool
 	// Compute serializes replacement with other operations on the same session key.
-	sess, _ := l.sessions.Compute(laddr, remoteAddr, func(sess *UDPSession, ok bool) (*UDPSession, xsync.ComputeOp) {
+	sess, _ = l.sessions.Compute(laddr, remoteAddr, func(sess *UDPSession, ok bool) (*UDPSession, xsync.ComputeOp) {
 		if ok {
 			// If we have a valid conversation id or we cannot get conversation id from the packet,
 			// just feed the data into the existing session.
@@ -1460,8 +1475,7 @@ func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr
 	}
 
 	// basic check for minimum packet size
-	// NOTE: OOB allows sender small packets and even empty packets.
-	if len(data) < min(IKCP_OVERHEAD, fecHeaderSizePlus2+convSize) {
+	if len(data) < minPlaintext {
 		return
 	}
 
@@ -1474,20 +1488,20 @@ func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr
 	switch fecFlag {
 	case typeData:
 		// data packet of FEC, conversation id inside
-		if len(data) < fecHeaderSizePlus2+IKCP_OVERHEAD {
+		if len(data) < fecPacketHeaderSize+IKCP_OVERHEAD {
 			break
 		}
 
 		hasConv = true
-		conv = binary.LittleEndian.Uint32(data[fecHeaderSizePlus2:])
-		sn = binary.LittleEndian.Uint32(data[fecHeaderSizePlus2+IKCP_SN_OFFSET:])
+		conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
+		sn = binary.LittleEndian.Uint32(data[fecPacketHeaderSize+IKCP_SN_OFFSET:])
 	case typeParity:
 		// parity packet of FEC, conversation id inside
 	case typeOOB:
 		// OOB packets always carry the conversation ID immediately after the FEC header.
 		hasConv = true
-		// Data layout: | FEC header (fecHeaderSizePlus2) | conv (4B) | OOB payload |
-		conv = binary.LittleEndian.Uint32(data[fecHeaderSizePlus2:])
+		// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
+		conv = binary.LittleEndian.Uint32(data[fecPacketHeaderSize:])
 	default:
 		// packet without FEC
 		if len(data) < IKCP_OVERHEAD { // basic check for minimum kcp packet size
@@ -1578,6 +1592,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 
 // AcceptKCP accepts a KCP connection
 func (l *Listener) AcceptKCP() (*UDPSession, error) {
+	// Check terminal states first because select may choose any ready case.
 	if l.isClosed() {
 		return nil, errors.WithStack(io.ErrClosedPipe)
 	}
@@ -1609,6 +1624,8 @@ func (l *Listener) AcceptKCP() (*UDPSession, error) {
 
 		return nil, errors.WithStack(errTimeout)
 	case c := <-l.acceptCh:
+		// The accept case may win while shutdown or a read error is also ready.
+		// Close the dequeued session before returning that terminal state.
 		if l.isClosed() {
 			c.Close()
 			return nil, errors.WithStack(io.ErrClosedPipe)
@@ -1766,7 +1783,7 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 	runtime.AddCleanup(l, freeDeadline, l.acceptDeadline)
 
 	if pp, ok := conn.(PacketPusher); ok {
-		l.sessions = newConnManager()
+		l.sessions.connManager = newConnManager()
 		pp.SetPacketReceiver(l.pushedPacket)
 		return l, nil
 	}
@@ -1802,13 +1819,13 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 		}
 
 		l.udpPort = uint16(laddr.Port)
-		l.sessions = newConnManagerUnspecified()
+		l.sessions.connManager = newConnManagerUnspecified()
 		go l.readLoopUnspecified()
 		return l, nil
 	}
 
 genericListener:
-	l.sessions = newConnManager()
+	l.sessions.connManager = newConnManager()
 	go l.readLoop()
 	return l, nil
 }
