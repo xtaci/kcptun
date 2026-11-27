@@ -65,7 +65,7 @@ github.com/russross/blackfriday/v2
 # github.com/urfave/cli v1.22.17
 ## explicit; go 1.11
 github.com/urfave/cli
-# github.com/xtaci/kcp-go/v5 v5.7.9
+# github.com/xtaci/kcp-go/v5 v5.7.10
 ## explicit; go 1.26.2
 github.com/xtaci/kcp-go/v5
 github.com/xtaci/kcp-go/v5/internal/cmsg
