@@ -75,7 +75,7 @@ github.com/xtaci/kcp-go/v5/internal/lib/sync
 # github.com/xtaci/qpp v1.1.25
 ## explicit; go 1.22.3
 github.com/xtaci/qpp
-# github.com/xtaci/smux v1.5.62-0.20261121123548-9d53ac27e12b
+# github.com/xtaci/smux v1.5.62
 ## explicit; go 1.24.0
 github.com/xtaci/smux
 github.com/xtaci/smux/internal/lib/sync
