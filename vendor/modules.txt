@@ -62,12 +62,10 @@ github.com/puzpuzpuz/xsync/v4
 # github.com/russross/blackfriday/v2 v2.1.0
 ## explicit
 github.com/russross/blackfriday/v2
-# github.com/tjfoc/gmsm v1.4.1
-## explicit; go 1.14
 # github.com/urfave/cli v1.22.17
 ## explicit; go 1.11
 github.com/urfave/cli
-# github.com/xtaci/kcp-go/v5 v5.7.9-0.20261124103319-243b9379aa9f
+# github.com/xtaci/kcp-go/v5 v5.7.9
 ## explicit; go 1.26.2
 github.com/xtaci/kcp-go/v5
 github.com/xtaci/kcp-go/v5/internal/cmsg
