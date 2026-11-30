@@ -162,7 +162,7 @@ type (
 
 		// settings
 		laddr                       libnetip.AddrInterface
-		localAddr, remoteAddr       *net.UDPAddr
+		localAddr, remoteAddr       net.Addr
 		readDeadline, writeDeadline *deadline.Deadline
 		readNotify                  atomic.Pointer[func()] // see SetReadNotify
 		headerSize                  int                    // the header size additional to a KCP frame
@@ -180,6 +180,13 @@ type (
 
 		// outgoing packet sender
 		sender sender
+
+		// updaterSuspended reports whether the periodic update() loop is suspended because
+		// there are no outstanding KCP segments, the remote window is open, and
+		// no probes or ACKs are pending. resumeUpdate() clears the flag and schedules
+		// the loop when a KCP operation requires another update. The idle check and
+		// Store are performed under mutex; resumeUpdate() uses an atomic compare-and-swap.
+		updaterSuspended atomic.Bool
 
 		// platform-dependent optimizations
 		platform platform
@@ -235,7 +242,7 @@ func (s *UDPSession) output(buf []byte, size int) {
 }
 
 // newUDPSession creates a new UDP session for a client or server.
-func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn net.PacketConn, ownConn bool, laddr libnetip.AddrInterface, localAddr, remoteAddr *net.UDPAddr, block BlockCrypt) *UDPSession {
+func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn net.PacketConn, ownConn bool, laddr libnetip.AddrInterface, localAddr, remoteAddr net.Addr, block BlockCrypt) *UDPSession {
 	sess := new(UDPSession)
 	sess.writeGate = make(chan struct{}, 1)
 	sess.writeGate <- struct{}{}
@@ -317,7 +324,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 }
 
 // readLocked copies data that is ready into b and reports whether there was
-// any. It must be called with s.mu held.
+// any. It must be called with s.mutex held.
 func (s *UDPSession) readLocked(b []byte) (int, bool) {
 	// input points to the current position in recvbuf. If the previous read's
 	// buffer was too small, the remaining data is saved in input for the next
@@ -332,6 +339,9 @@ func (s *UDPSession) readLocked(b []byte) (int, bool) {
 	if size <= 0 {
 		return 0, false
 	}
+	// Recv can schedule a window update; resume after either KCP read path.
+	defer s.resumeUpdate()
+
 	// If b is large enough, read directly from KCP into b without an
 	// intermediate buffer.
 	if len(b) >= size {
@@ -470,6 +480,9 @@ func (s *UDPSession) writeBuffers(v [][]byte) (n int, ok bool) {
 		return
 	}
 
+	// Data is now queued in KCP; restart the suspended update loop so
+	// retransmission timers run until everything is acknowledged.
+	s.resumeUpdate()
 	DefaultSnmp.addBytesSent(n)
 	s.writeWait(n)
 	return
@@ -1001,6 +1014,13 @@ func (s *UDPSession) update() {
 		if waitsnd < int(s.kcp.snd_wnd) {
 			s.notifyWriteEvent()
 		}
+		// A full flush clears pending ACKs and probes. Keep updating when the
+		// remote window is closed so window probing continues.
+		if waitsnd == 0 && s.kcp.rmt_wnd > 0 {
+			s.updaterSuspended.Store(true)
+			s.mutex.Unlock()
+			return
+		}
 		s.mutex.Unlock()
 		// self-synchronized timed scheduling
 		fn := s.updateFn
@@ -1008,6 +1028,18 @@ func (s *UDPSession) update() {
 			fn = s.update
 		}
 		SystemTimedSched.Put(fn, time.Now().Add(time.Duration(interval)*time.Millisecond))
+	}
+}
+
+// resumeUpdate re-arms the periodic update loop if it is suspended. The
+// compare-and-swap ensures that only one caller schedules the loop.
+func (s *UDPSession) resumeUpdate() {
+	if s.updaterSuspended.CompareAndSwap(true, false) {
+		fn := s.updateFn
+		if fn == nil {
+			fn = s.update
+		}
+		SystemTimedSched.Put(fn, time.Now())
 	}
 }
 
@@ -1240,22 +1272,31 @@ func (s *UDPSession) kcpInput(data []byte) {
 	// type markers 0x00f1-0x00f3.
 	fecFlag := binary.LittleEndian.Uint16(data[4:])
 
+	if fecFlag == typeOOB {
+		DefaultSnmp.increaseOOBPackets()
+		if callback := s.callbackForOOB.Load(); callback != nil {
+			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
+			(*callback)(data[oobHeaderSize:])
+		}
+		return
+	}
+	if (fecFlag == typeData || fecFlag == typeParity) && len(data) < fecPacketHeaderSize {
+		DefaultSnmp.increaseInErrs()
+		return
+	}
+
+	// Unlock before waking the updater.
+	defer s.resumeUpdate()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.isClosed() {
+		return
+	}
+
 	switch fecFlag {
 	case typeData, typeParity: // packet with FEC
-		if len(data) < fecPacketHeaderSize {
-			DefaultSnmp.increaseInErrs()
-			return
-		}
-
 		var kcpInErrors uint64
 		f := fecPacket(data)
-
-		// lock
-		s.mutex.Lock()
-		defer s.mutex.Unlock()
-		if s.isClosed() {
-			return
-		}
 
 		// if fecDecoder is not initialized, create one with default parameter
 		// lazy initialization
@@ -1288,50 +1329,21 @@ func (s *UDPSession) kcpInput(data []byte) {
 			defaultBufferPool.Put(r)
 		}
 
-		// to notify the readers to receive the data if there's any
-		if n := s.kcp.PeekSize(); n > 0 {
-			s.notifyReadEvent()
-		}
-
-		// to notify the writers if the window size allows to send more packets
-		// and the remote window size is not full.
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
-			s.notifyWriteEvent()
-		}
-
 		if kcpInErrors > 0 {
 			DefaultSnmp.addKCPInErrors(kcpInErrors)
 		}
-	case typeOOB:
-		// Count received OOB packet
-		DefaultSnmp.increaseOOBPackets()
-		// If an OOB callback is registered, invoke it synchronously.
-		// The callback is responsible for ensuring non-blocking behavior.
-		if callback := s.callbackForOOB.Load(); callback != nil {
-			// Data layout: | FEC header (fecPacketHeaderSize) | conv (4B) | OOB payload |
-			(*callback)(data[oobHeaderSize:])
-		}
 	default: // packet without FEC
-		s.mutex.Lock()
-		defer s.mutex.Unlock()
-		if s.isClosed() {
-			return
-		}
-
 		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 			DefaultSnmp.addKCPInErrors(1)
 		}
 
-		if n := s.kcp.PeekSize(); n > 0 {
-			s.notifyReadEvent()
-		}
+	}
 
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
-			s.notifyWriteEvent()
-		}
-		return
+	if s.kcp.PeekSize() > 0 {
+		s.notifyReadEvent()
+	}
+	if s.kcp.WaitSnd() < int(s.kcp.snd_wnd) {
+		s.notifyWriteEvent()
 	}
 }
 
@@ -1369,7 +1381,7 @@ type (
 		dataShards   int            // number of FEC data shards
 		parityShards int            // number of FEC parity shards
 		conn         net.PacketConn // the underlying packet connection
-		udpPort      uint16         // the local UDP port, if applicable
+		localPort    uint16         // the local UDP port, if applicable
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
 		sessions connManagerImpl // all sessions accepted by this Listener
@@ -1385,7 +1397,7 @@ type (
 )
 
 // getConn finds or atomically creates the session for an incoming packet.
-func (l *Listener) getConn(laddr libnetip.AddrInterface, localAddr, remoteAddr *net.UDPAddr, hasConv bool, conv, sn uint32) (*UDPSession, bool) {
+func (l *Listener) getConn(laddr libnetip.AddrInterface, localAddr, remoteAddr net.Addr, hasConv bool, conv, sn uint32) (*UDPSession, bool) {
 	sess, loaded := l.sessions.Load(laddr, remoteAddr)
 	if loaded && (!hasConv || conv == sess.kcp.conv) {
 		return sess, false
@@ -1432,7 +1444,7 @@ func (l *Listener) getConn(laddr libnetip.AddrInterface, localAddr, remoteAddr *
 // dispatch is the Listener's packet input handler.
 // It decrypts the packet, demultiplexes by remote address,
 // and dispatches to existing sessions or creates new ones.
-func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr, remoteAddr *net.UDPAddr) {
+func (l *Listener) dispatch(data []byte, laddr libnetip.AddrInterface, localAddr, remoteAddr net.Addr) {
 	if !l.shutdown.Add(1) {
 		return
 	}
@@ -1761,7 +1773,7 @@ func ListenWithOptions(laddr string, block BlockCrypt, dataShards, parityShards 
 }
 
 // ServeConn serves the KCP protocol over a single packet connection.
-// Packets with a source address other than a non-nil *net.UDPAddr are ignored.
+// Packets with a nil source address or a nil *net.UDPAddr are ignored.
 func ServeConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketConn) (*Listener, error) {
 	return serveConn(block, dataShards, parityShards, conn, false)
 }
@@ -1783,19 +1795,21 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 	runtime.AddCleanup(l, freeDeadline, l.acceptDeadline)
 
 	if pp, ok := conn.(PacketPusher); ok {
-		l.sessions.connManager = newConnManager()
+		l.sessions.connManager = newConnManagerCustom()
 		pp.SetPacketReceiver(l.pushedPacket)
+		return l, nil
+	}
+
+	udpConn, ok := conn.(udpConn)
+	if !ok {
+		l.sessions.connManager = newConnManagerCustom()
+		go l.readLoop()
 		return l, nil
 	}
 
 	// Use scope for goto jumping to generic case below.
 	{
 		if !cmsg.SupportsControlMessage {
-			goto genericListener
-		}
-
-		udpConn, ok := conn.(udpConn)
-		if !ok {
 			goto genericListener
 		}
 
@@ -1818,7 +1832,7 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 			return nil, errors.WithStack(err)
 		}
 
-		l.udpPort = uint16(laddr.Port)
+		l.localPort = uint16(laddr.Port)
 		l.sessions.connManager = newConnManagerUnspecified()
 		go l.readLoopUnspecified()
 		return l, nil
@@ -1826,8 +1840,17 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 
 genericListener:
 	l.sessions.connManager = newConnManager()
-	go l.readLoop()
+	go l.readLoopUDP()
 	return l, nil
+}
+
+func generateConv() (uint32, error) {
+	var conv [4]byte
+	if _, err := io.ReadFull(rand.Reader, conv[:]); err != nil {
+		return 0, errors.WithStack(err)
+	}
+	convid := binary.LittleEndian.Uint32(conv[:])
+	return convid, nil
 }
 
 // Dial connects to the remote address "raddr" on the network "udp" without encryption and FEC
@@ -1851,8 +1874,7 @@ func DialWithOptions(raddr string, block BlockCrypt, dataShards, parityShards in
 		return nil, errors.WithStack(err)
 	}
 
-	var convid uint32
-	err = binary.Read(rand.Reader, binary.LittleEndian, &convid)
+	convid, err := generateConv()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1870,57 +1892,42 @@ func DialWithOptions(raddr string, block BlockCrypt, dataShards, parityShards in
 }
 
 // NewConn4 establishes a session that speaks KCP over a packet connection.
-// raddr must be a non-nil *net.UDPAddr. Packets with a nil or non-UDP source
-// address are ignored.
-// TODO: use *net.UDPAddr in future.
+// raddr must be a non-nil net.Addr. Packets with a nil source address are ignored.
 func NewConn4(convid uint32, raddr net.Addr, block BlockCrypt, dataShards, parityShards int, ownConn bool, conn net.PacketConn) (*UDPSession, error) {
-	remoteAddr, ok := raddr.(*net.UDPAddr)
-	if !ok {
-		return nil, errors.New("invalid remote address type")
-	}
-	if remoteAddr == nil {
-		return nil, errors.New("nil remote address")
+	if !isValidAddr(raddr) {
+		return nil, errors.New("invalid remote address")
 	}
 
-	return newUDPSession(convid, dataShards, parityShards, nil, conn, ownConn, libnetip.AddrInterface{}, nil, remoteAddr, block), nil
+	return newUDPSession(convid, dataShards, parityShards, nil, conn, ownConn, libnetip.AddrInterface{}, nil, raddr, block), nil
 }
 
 // NewConn3 establishes a session that speaks KCP over a packet connection.
-// raddr must be a non-nil *net.UDPAddr. Packets with a nil or non-UDP source
-// address are ignored.
-// TODO: Remove this function in the future, as it is redundant with NewConn4.
+// raddr must be a non-nil net.Addr. Packets with a nil source address are ignored.
+//
+// TODO: Remove this function in the future. It is redundant with NewConn4, which provides the same functionality with an additional `ownConn` parameter to indicate whether the connection is owned by the caller or not.
+//
+// Deprecated: Use NewConn4 instead. This function is retained for backward compatibility, but it is redundant with NewConn4 and may be removed in the future.
 func NewConn3(convid uint32, raddr net.Addr, block BlockCrypt, dataShards, parityShards int, conn net.PacketConn) (*UDPSession, error) {
-	remoteAddr, ok := raddr.(*net.UDPAddr)
-	if !ok {
-		return nil, errors.New("invalid remote address type")
-	}
-	if remoteAddr == nil {
-		return nil, errors.New("nil remote address")
+	if !isValidAddr(raddr) {
+		return nil, errors.New("invalid remote address")
 	}
 
-	return newUDPSession(convid, dataShards, parityShards, nil, conn, false, libnetip.AddrInterface{}, nil, remoteAddr, block), nil
+	return newUDPSession(convid, dataShards, parityShards, nil, conn, false, libnetip.AddrInterface{}, nil, raddr, block), nil
 }
 
 // NewConn2 establishes a session that speaks KCP over a packet connection.
-// raddr must be a non-nil *net.UDPAddr. Packets with a nil or non-UDP source
-// address are ignored.
-// TODO: use *net.UDPAddr in future.
+// raddr must be a non-nil net.Addr. Packets with a nil source address are ignored.
 func NewConn2(raddr net.Addr, block BlockCrypt, dataShards, parityShards int, conn net.PacketConn) (*UDPSession, error) {
-	remoteAddr, ok := raddr.(*net.UDPAddr)
-	if !ok {
-		return nil, errors.New("invalid remote address type")
-	}
-	if remoteAddr == nil {
-		return nil, errors.New("nil remote address")
+	if !isValidAddr(raddr) {
+		return nil, errors.New("invalid remote address")
 	}
 
-	var convid uint32
-	err := binary.Read(rand.Reader, binary.LittleEndian, &convid)
+	convid, err := generateConv()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	return NewConn3(convid, remoteAddr, block, dataShards, parityShards, conn)
+	return NewConn3(convid, raddr, block, dataShards, parityShards, conn)
 }
 
 // NewConn establishes a session that speaks KCP over a packet connection.
