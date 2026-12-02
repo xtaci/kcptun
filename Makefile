@@ -1,12 +1,16 @@
 BUILD_DIR := build
+BUILD_TAGS ?=
 TARGETS := darwin/amd64 darwin/arm64 freebsd/amd64 \
 	linux/386 linux/amd64 linux/arm5 linux/arm6 linux/arm7 \
 	linux/arm64 linux/loong64 linux/mips linux/mipsle \
 	windows/386 windows/amd64 windows/arm64
 
-.PHONY: all build check-go clean
+.PHONY: all build nosnmp check-go clean
 
 all: build
+
+nosnmp: BUILD_TAGS = kcp_no_snmp
+nosnmp: build
 
 build: check-go
 	@set -e; \
@@ -42,8 +46,8 @@ build: check-go
 		server="server_$${os}_$${suffix}$${ext}"; \
 		echo "--- Building $$os/$$suffix ---"; \
 		export GO111MODULE=on CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" GOARM="$$goarm" GOMIPS="$$gomips"; \
-		go build -mod=vendor -ldflags "-X main.VERSION=$$version -s -w" -o "$$build_dir/$$client" ./client; \
-		go build -mod=vendor -ldflags "-X main.VERSION=$$version -s -w" -o "$$build_dir/$$server" ./server; \
+		go build $(if $(strip $(BUILD_TAGS)),-tags "$(BUILD_TAGS)") -mod=vendor -ldflags "-X main.VERSION=$$version -s -w" -o "$$build_dir/$$client" ./client; \
+		go build $(if $(strip $(BUILD_TAGS)),-tags "$(BUILD_TAGS)") -mod=vendor -ldflags "-X main.VERSION=$$version -s -w" -o "$$build_dir/$$server" ./server; \
 		if $$use_upx; then \
 			upx "$$build_dir/$$client" "$$build_dir/$$server" || echo "Warning: UPX compression failed."; \
 		fi; \

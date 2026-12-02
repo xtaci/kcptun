@@ -20,6 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+//go:build !kcp_no_snmp
+
 package std
 
 import (
@@ -45,6 +47,10 @@ func SnmpLogger(path string, interval int) {
 			// Continue logging even if one write fails
 		}
 	}
+}
+
+func logSnmp() {
+	log.Printf("KCP SNMP:%+v", kcp.DefaultSnmp.Copy())
 }
 
 // writeSnmpRecord writes a single SNMP record to the log file.

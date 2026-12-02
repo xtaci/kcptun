@@ -113,6 +113,7 @@ $ cd build
 ```
 
 `make` (or `make build`) checks the Go environment and creates release tarballs and a `SHA1SUMS` file in `build/`. The tarballs exclude macOS hidden metadata files (such as `._*`) to improve cross-platform extraction compatibility. Run `make clean` to remove `build/`.
+Run `make nosnmp` to build release packages with the `kcp_no_snmp` Go build tag, disabling kcp-go's SNMP support. Other Go build tags can be passed through `BUILD_TAGS`.
 
 GitHub Actions runs tests, `go vet`, and builds on Linux, macOS, and Windows, runs the race detector on Linux, and cross-compiles the release targets using vendored dependencies.
 
