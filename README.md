@@ -22,8 +22,8 @@
 ## Table of Contents
 
 - [Requirements](#requirements)
-- [QuickStart](#quickstart)
 - [Building from source](#building-from-source)
+- [QuickStart](#quickstart)
 - [Performance](#performance)
 - [Basic Tuning Guide](#basic-tuning-guide)
    - [To Improve Throughput](#to-improve-throughput)
@@ -56,6 +56,27 @@
 Building from source requires Go 1.26.0 or later.
 
 *NOTE: If you are using KVM, ensure that the guest OS supports AES instructions.*
+
+## Building from source
+
+```
+$ git clone https://github.com/xtaci/kcptun.git
+$ cd kcptun
+$ go build -o client ./client
+$ go build -o server ./server
+```
+
+These commands build binaries for the current platform. To cross-compile and package release builds for the supported targets, run:
+
+```
+$ make
+$ cd build
+```
+
+`make` (or `make build`) checks the Go environment and creates release tarballs and a `SHA1SUMS` file in `build/`. The tarballs exclude macOS hidden metadata files (such as `._*`) to improve cross-platform extraction compatibility. Run `make clean` to remove `build/`.
+Run `make nosnmp` to build release packages with the `kcp_no_snmp` Go build tag, disabling kcp-go's SNMP support. Other Go build tags can be passed through `BUILD_TAGS`.
+
+GitHub Actions runs tests, `go vet`, and builds on Linux, macOS, and Windows, runs the race detector on Linux, and cross-compiles the release targets using vendored dependencies.
 
 ## QuickStart
 
@@ -95,27 +116,6 @@ which relays the original connection:
 > Application -> Target Server(9000/tcp) 
 
 **_OR START WITH THESE COMPLETE CONFIGURATION FILES:_** [client](https://github.com/xtaci/kcptun/blob/master/dist/local.json.example) --> [server](https://github.com/xtaci/kcptun/blob/master/dist/server.json.example)
-
-## Building from source
-
-```
-$ git clone https://github.com/xtaci/kcptun.git
-$ cd kcptun
-$ go build -o client ./client
-$ go build -o server ./server
-```
-
-These commands build binaries for the current platform. To cross-compile and package release builds for the supported targets, run:
-
-```
-$ make
-$ cd build
-```
-
-`make` (or `make build`) checks the Go environment and creates release tarballs and a `SHA1SUMS` file in `build/`. The tarballs exclude macOS hidden metadata files (such as `._*`) to improve cross-platform extraction compatibility. Run `make clean` to remove `build/`.
-Run `make nosnmp` to build release packages with the `kcp_no_snmp` Go build tag, disabling kcp-go's SNMP support. Other Go build tags can be passed through `BUILD_TAGS`.
-
-GitHub Actions runs tests, `go vet`, and builds on Linux, macOS, and Windows, runs the race detector on Linux, and cross-compiles the release targets using vendored dependencies.
 
 ## Performance
 
